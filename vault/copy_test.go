@@ -161,7 +161,7 @@ func TestCopy_PreservesContent(t *testing.T) {
 		t.Fatalf("decode key hash: %v", err)
 	}
 
-	ciphertext, err := eng.Store.Get(dstKeyHash)
+	ciphertext, err := eng.nodeCiphertext(dstNode)
 	if err != nil {
 		t.Fatalf("Store.Get: %v", err)
 	}

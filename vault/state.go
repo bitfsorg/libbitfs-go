@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 )
 
@@ -44,6 +46,8 @@ type NodeState struct {
 	Domain       string            `json:"domain,omitempty"`
 	OnChain      bool              `json:"on_chain,omitempty"`
 	Compression  int32             `json:"compression,omitempty"`
+	ContentID    string            `json:"content_id,omitempty"` // hex SHA256(ciphertext); empty = legacy blob stored under key_hash
+	Deleted      bool              `json:"deleted,omitempty"`    // removed from the tree; kept for key lookup
 }
 
 // ChildState tracks a child entry within a directory.
@@ -102,20 +106,73 @@ func LoadLocalState(path string) (*LocalState, error) {
 	if err := json.Unmarshal(data, &state); err != nil {
 		return nil, fmt.Errorf("vault: parse local state: %w", err)
 	}
-	if state.Nodes == nil {
-		state.Nodes = make(map[string]*NodeState)
-	}
-	if state.UTXOs == nil {
-		state.UTXOs = make([]*UTXOState, 0)
-	}
-	if state.RootTxID == nil {
-		state.RootTxID = make(map[uint32]string)
-	}
-	if state.PublishBindings == nil {
-		state.PublishBindings = make([]*PublishBinding, 0)
-	}
+	state.normalize()
 	state.path = path
 	return &state, nil
+}
+
+// normalize fills in nil collections after decoding and derives node paths
+// from the directory tree (repairing state written by older versions).
+func (s *LocalState) normalize() {
+	if s.Nodes == nil {
+		s.Nodes = make(map[string]*NodeState)
+	}
+	if s.UTXOs == nil {
+		s.UTXOs = make([]*UTXOState, 0)
+	}
+	if s.RootTxID == nil {
+		s.RootTxID = make(map[uint32]string)
+	}
+	if s.PublishBindings == nil {
+		s.PublishBindings = make([]*PublishBinding, 0)
+	}
+	s.rebuildPaths()
+}
+
+// clone returns a deep copy of the persistent state.
+func (s *LocalState) clone() *LocalState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	c := NewLocalState(s.path)
+	for k, n := range s.Nodes {
+		cp := *n
+		cp.ChildIndices = append([]uint32(nil), n.ChildIndices...)
+		cp.Children = make([]*ChildState, len(n.Children))
+		for i, ch := range n.Children {
+			chCopy := *ch
+			cp.Children[i] = &chCopy
+		}
+		if n.Metadata != nil {
+			cp.Metadata = make(map[string]string, len(n.Metadata))
+			for mk, mv := range n.Metadata {
+				cp.Metadata[mk] = mv
+			}
+		}
+		c.Nodes[k] = &cp
+	}
+	for _, u := range s.UTXOs {
+		cp := *u
+		c.UTXOs = append(c.UTXOs, &cp)
+	}
+	for k, t := range s.RootTxID {
+		c.RootTxID[k] = t
+	}
+	for _, b := range s.PublishBindings {
+		cp := *b
+		c.PublishBindings = append(c.PublishBindings, &cp)
+	}
+	return c
+}
+
+// restore replaces the persistent state with that of from.
+func (s *LocalState) restore(from *LocalState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Nodes = from.Nodes
+	s.UTXOs = from.UTXOs
+	s.RootTxID = from.RootTxID
+	s.PublishBindings = from.PublishBindings
 }
 
 // Reload re-reads the state file from disk (used after acquiring write lock).
@@ -128,12 +185,7 @@ func (s *LocalState) Reload() error {
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.Nodes = fresh.Nodes
-	s.UTXOs = fresh.UTXOs
-	s.RootTxID = fresh.RootTxID
-	s.PublishBindings = fresh.PublishBindings
+	s.restore(fresh)
 	return nil
 }
 
@@ -162,15 +214,8 @@ func (s *LocalState) Save() error {
 		return fmt.Errorf("vault: create state directory: %w", err)
 	}
 
-	// Write to a temporary file, then atomically rename.
-	// This prevents partial writes from corrupting the state file.
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
-		return fmt.Errorf("vault: write state tmp: %w", err)
-	}
-	if err := os.Rename(tmp, s.path); err != nil {
-		_ = os.Remove(tmp) // best-effort cleanup
-		return fmt.Errorf("vault: rename state: %w", err)
+	if err := writeFileAtomic(s.path, data); err != nil {
+		return fmt.Errorf("vault: write state: %w", err)
 	}
 	return nil
 }
@@ -251,18 +296,156 @@ func (s *LocalState) SetNode(pubKeyHex string, node *NodeState) {
 	s.Nodes[pubKeyHex] = node
 }
 
-// FindNodeByPath returns the node at the given filesystem path.
+// FindNodeByPath returns the node at the given filesystem path, searching
+// vaults in index order. Use FindNodeInVault when the vault is known: the same
+// path can exist in several vaults.
 // Note: the returned pointer escapes the mutex. Callers that mutate the
 // returned node must do so within withWriteLock to ensure consistency.
 func (s *LocalState) FindNodeByPath(path string) *NodeState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, node := range s.Nodes {
-		if node.Path == path {
-			return node
+	for _, idx := range s.vaultIndices() {
+		if n := s.findInVault(idx, path); n != nil {
+			return n
 		}
 	}
 	return nil
+}
+
+// FindNodeInVault returns the node at the given path in one vault, resolving
+// the path through directory entries from the vault root.
+// The pointer caveat of FindNodeByPath applies.
+func (s *LocalState) FindNodeInVault(vaultIdx uint32, path string) *NodeState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.findInVault(vaultIdx, path)
+}
+
+// findInVault implements FindNodeInVault. Caller holds s.mu.
+func (s *LocalState) findInVault(vaultIdx uint32, path string) *NodeState {
+	node := s.vaultRoot(vaultIdx)
+	if node == nil {
+		// No tree to walk; fall back to recorded paths.
+		for _, n := range s.Nodes {
+			if n.VaultIndex == vaultIdx && !n.Deleted && n.Path == path {
+				return n
+			}
+		}
+		return nil
+	}
+
+	for _, name := range strings.Split(path, "/") {
+		if name == "" || name == "." {
+			continue
+		}
+		var next *NodeState
+		for _, c := range node.Children {
+			if c.Name == name {
+				next = s.Nodes[c.PubKey]
+				break
+			}
+		}
+		if next == nil || next.Deleted {
+			return nil
+		}
+		node = next
+	}
+	return node
+}
+
+// vaultRoot returns the root directory node of a vault. Caller holds s.mu.
+func (s *LocalState) vaultRoot(vaultIdx uint32) *NodeState {
+	for _, n := range s.Nodes {
+		if n.VaultIndex == vaultIdx && n.Type == "dir" && n.Path == "/" {
+			return n
+		}
+	}
+	return nil
+}
+
+// vaultIndices lists the vaults that have nodes, in order. Caller holds s.mu.
+func (s *LocalState) vaultIndices() []uint32 {
+	seen := make(map[uint32]bool)
+	var out []uint32
+	for _, n := range s.Nodes {
+		if !seen[n.VaultIndex] {
+			seen[n.VaultIndex] = true
+			out = append(out, n.VaultIndex)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// rebuildPaths recomputes NodeState.Path from the directory trees and marks
+// nodes that no directory refers to as deleted. Vaults without a root are left
+// alone. A hard-linked node keeps the first path found.
+func (s *LocalState) rebuildPaths() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rooted := make(map[uint32]bool)
+	reached := make(map[*NodeState]bool)
+	var queue []*NodeState
+	for _, idx := range s.vaultIndices() {
+		if root := s.vaultRoot(idx); root != nil {
+			rooted[idx] = true
+			reached[root] = true
+			queue = append(queue, root)
+		}
+	}
+	for len(queue) > 0 {
+		dir := queue[0]
+		queue = queue[1:]
+		for _, c := range dir.Children {
+			n := s.Nodes[c.PubKey]
+			if n == nil || n.Deleted || reached[n] {
+				continue
+			}
+			reached[n] = true
+			n.Path = strings.TrimSuffix(dir.Path, "/") + "/" + c.Name
+			queue = append(queue, n)
+		}
+	}
+	for _, n := range s.Nodes {
+		if rooted[n.VaultIndex] && !reached[n] {
+			n.Path = ""
+			n.Deleted = true
+		}
+	}
+}
+
+// linkCount returns how many directory entries refer to a node.
+func (s *LocalState) linkCount(pubKeyHex string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := 0
+	for _, n := range s.Nodes {
+		if n.Deleted {
+			continue
+		}
+		for _, c := range n.Children {
+			if c.PubKey == pubKeyHex {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+// nodesByKeyHash returns all nodes (deleted ones included) with a key_hash,
+// ordered by pubkey.
+func (s *LocalState) nodesByKeyHash(keyHashHex string) []*NodeState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []*NodeState
+	for _, n := range s.Nodes {
+		if keyHashHex != "" && n.KeyHash == keyHashHex {
+			out = append(out, n)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PubKeyHex < out[j].PubKeyHex })
+	return out
 }
 
 // GetPublishBinding returns the publish binding for a domain, or nil if not found.

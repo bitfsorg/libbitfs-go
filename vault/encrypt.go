@@ -1,7 +1,6 @@
 package vault
 
 import (
-	"bytes"
 	"encoding/hex"
 	"fmt"
 	"time"
@@ -29,7 +28,7 @@ func (v *Vault) EncryptNode(opts *EncryptOpts) (*Result, error) {
 }
 
 func (v *Vault) encryptNodeInner(opts *EncryptOpts) (*Result, error) {
-	nodeState := v.State.FindNodeByPath(opts.Path)
+	nodeState := v.State.FindNodeInVault(opts.VaultIndex, opts.Path)
 	if nodeState == nil {
 		return nil, fmt.Errorf("vault: node %q not found", opts.Path)
 	}
@@ -46,28 +45,18 @@ func (v *Vault) encryptNodeInner(opts *EncryptOpts) (*Result, error) {
 		return nil, fmt.Errorf("vault: derive key: %w", err)
 	}
 
-	// Read current ciphertext from store.
-	keyHash := mustDecodeHex(nodeState.KeyHash)
-	ciphertext, err := v.Store.Get(keyHash)
+	// Re-encrypt FREE -> PRIVATE. The current blob stays in place until commit.
+	plaintext, err := v.readPlaintext(nodeState)
 	if err != nil {
-		return nil, fmt.Errorf("vault: read content: %w", err)
+		return nil, fmt.Errorf("vault: %q: %w", opts.Path, err)
 	}
-
-	// Re-encrypt FREE → PRIVATE.
-	reEncResult, err := method42.ReEncrypt(ciphertext, kp.PrivateKey, kp.PublicKey, keyHash, method42.AccessFree, method42.AccessPrivate)
+	encResult, err := method42.Encrypt(plaintext, kp.PrivateKey, kp.PublicKey, method42.AccessPrivate)
 	if err != nil {
 		return nil, fmt.Errorf("vault: re-encrypt: %w", err)
 	}
-
-	// Store new ciphertext (key_hash changes because derivation differs).
-	if err := v.Store.Put(reEncResult.KeyHash, reEncResult.Ciphertext); err != nil {
+	contentID, err := v.putContent(encResult.Ciphertext)
+	if err != nil {
 		return nil, fmt.Errorf("vault: store re-encrypted: %w", err)
-	}
-
-	// Delete old ciphertext only if key_hash changed (it won't when
-	// key_hash = SHA256(SHA256(plaintext)) which is access-mode-independent).
-	if !bytes.Equal(keyHash, reEncResult.KeyHash) {
-		_ = v.Store.Delete(keyHash)
 	}
 
 	// Build SelfUpdate payload.
@@ -76,7 +65,7 @@ func (v *Vault) encryptNodeInner(opts *EncryptOpts) (*Result, error) {
 		Type:      metanet.NodeTypeFile,
 		Op:        metanet.OpUpdate,
 		Access:    metanet.AccessPrivate,
-		KeyHash:   reEncResult.KeyHash,
+		KeyHash:   encResult.KeyHash,
 		Timestamp: uint64(time.Now().Unix()),
 	}
 	if nodeState.MimeType != "" {
@@ -143,10 +132,7 @@ func (v *Vault) encryptNodeInner(opts *EncryptOpts) (*Result, error) {
 		return nil, fmt.Errorf("vault: batch encrypt tx: %w", err)
 	}
 
-	// Broadcast transaction if online.
-	if err := v.broadcastIfOnline(txHex); err != nil {
-		return nil, fmt.Errorf("vault: broadcast: %w", err)
-	}
+	v.queueTx(txHex, result)
 
 	success = true
 
@@ -155,7 +141,9 @@ func (v *Vault) encryptNodeInner(opts *EncryptOpts) (*Result, error) {
 	// Update local state.
 	nodeState.TxID = txIDHex
 	nodeState.Access = "private"
-	nodeState.KeyHash = hex.EncodeToString(reEncResult.KeyHash)
+	v.releaseContent(nodeState)
+	nodeState.KeyHash = hex.EncodeToString(encResult.KeyHash)
+	nodeState.ContentID = contentID
 	v.TrackBatchUTXOs(result, []string{nodeState.PubKeyHex}, changePubHex)
 
 	return &Result{

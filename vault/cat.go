@@ -2,16 +2,14 @@ package vault
 
 import (
 	"bytes"
-	"encoding/hex"
 	"fmt"
 	"io"
-
-	"github.com/bitfsorg/libbitfs-go/method42"
 )
 
 // CatOpts holds options for the Cat (view file) operation.
 type CatOpts struct {
-	Path string
+	VaultIndex uint32
+	Path       string
 }
 
 // FileInfo describes a file's metadata returned by Cat/Get.
@@ -25,7 +23,7 @@ type FileInfo struct {
 // The caller is responsible for reading from the returned io.Reader.
 func (v *Vault) Cat(opts *CatOpts) (io.Reader, *FileInfo, error) {
 	// 1. Find the node by path.
-	node := v.State.FindNodeByPath(opts.Path)
+	node := v.State.FindNodeInVault(opts.VaultIndex, opts.Path)
 	if node == nil {
 		return nil, nil, fmt.Errorf("vault: %q not found", opts.Path)
 	}
@@ -36,39 +34,14 @@ func (v *Vault) Cat(opts *CatOpts) (io.Reader, *FileInfo, error) {
 		return nil, nil, fmt.Errorf("vault: %q has no content (key_hash is empty)", opts.Path)
 	}
 
-	// 2. Decode key_hash.
-	keyHash, err := hex.DecodeString(node.KeyHash)
-	if err != nil {
-		return nil, nil, fmt.Errorf("vault: invalid key_hash for %q: %w", opts.Path, err)
-	}
-
-	// 3. Fetch ciphertext via ContentResolver.
-	ciphertext, err := v.Resolver.Fetch(keyHash)
-	if err != nil {
-		return nil, nil, fmt.Errorf("vault: fetch content for %q: %w", opts.Path, err)
-	}
-
-	// 4. Derive the node's key pair for decryption.
-	kp, err := v.Wallet.DeriveNodeKey(node.VaultIndex, node.ChildIndices, nil)
-	if err != nil {
-		return nil, nil, fmt.Errorf("vault: derive key for %q: %w", opts.Path, err)
-	}
-
-	// 5. Determine access mode.
-	var accessMode method42.Access
-	switch node.Access {
-	case "private":
-		accessMode = method42.AccessPrivate
-	case "paid":
+	if node.Access == "paid" {
 		return nil, nil, fmt.Errorf("vault: %q has paid access; use daemon buyer workflow to purchase content", opts.Path)
-	default:
-		accessMode = method42.AccessFree
 	}
 
-	// 6. Decrypt.
-	decResult, err := method42.Decrypt(ciphertext, kp.PrivateKey, kp.PublicKey, keyHash, accessMode)
+	// 2. Fetch and decrypt.
+	plaintext, err := v.readPlaintext(node)
 	if err != nil {
-		return nil, nil, fmt.Errorf("vault: decrypt %q: %w", opts.Path, err)
+		return nil, nil, fmt.Errorf("vault: %q: %w", opts.Path, err)
 	}
 
 	info := &FileInfo{
@@ -77,5 +50,5 @@ func (v *Vault) Cat(opts *CatOpts) (io.Reader, *FileInfo, error) {
 		Access:   node.Access,
 	}
 
-	return bytes.NewReader(decResult.Plaintext), info, nil
+	return bytes.NewReader(plaintext), info, nil
 }

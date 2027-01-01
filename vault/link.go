@@ -30,7 +30,7 @@ func (v *Vault) Link(opts *LinkOpts) (*Result, error) {
 
 func (v *Vault) linkInner(opts *LinkOpts) (*Result, error) {
 	// Find target node.
-	targetNode := v.State.FindNodeByPath(opts.TargetPath)
+	targetNode := v.State.FindNodeInVault(opts.VaultIndex, opts.TargetPath)
 	if targetNode == nil {
 		return nil, fmt.Errorf("vault: target %q not found", opts.TargetPath)
 	}
@@ -43,7 +43,7 @@ func (v *Vault) linkInner(opts *LinkOpts) (*Result, error) {
 
 // createSoftLink creates a new link node (CreateChild tx).
 func (v *Vault) createSoftLink(opts *LinkOpts, targetNode *NodeState) (*Result, error) {
-	_, _, err := v.EnsureRootExists(opts.VaultIndex)
+	_, _, err := v.ensureRoot(opts.VaultIndex)
 	if err != nil {
 		return nil, err
 	}
@@ -151,10 +151,7 @@ func (v *Vault) createSoftLink(opts *LinkOpts, targetNode *NodeState) (*Result, 
 		return nil, fmt.Errorf("vault: batch link tx: %w", err)
 	}
 
-	// Broadcast transaction if online.
-	if err := v.broadcastIfOnline(txHex); err != nil {
-		return nil, fmt.Errorf("vault: broadcast: %w", err)
-	}
+	v.queueTx(txHex, result)
 
 	success = true
 

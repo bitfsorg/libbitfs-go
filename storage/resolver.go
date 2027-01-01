@@ -61,25 +61,43 @@ func (r *ContentResolver) Fetch(keyHash []byte) ([]byte, error) {
 	}
 
 	// 2. Try daemon HTTP endpoints.
+	data, err := r.FetchRemote(keyHash, "")
+	if err != nil {
+		return nil, err
+	}
+	// Note: keyHash is SHA256(SHA256(plaintext)) — a content-addressing
+	// key, not a hash of the wire data. The stored/served bytes are
+	// ciphertext whose hash bears no relation to keyHash. Integrity of
+	// the ciphertext is verified at the decryption layer (AES-256-GCM
+	// authenticated encryption), not here.
+	//
+	// Cache locally for future access.
+	if r.Store != nil {
+		_ = r.Store.Put(keyHash, data) // best-effort cache
+	}
+	return data, nil
+}
+
+// FetchRemote retrieves ciphertext from the daemon endpoints only, without
+// caching it. Nodes with identical plaintext share a key_hash but not a
+// ciphertext; pnodeHex, if set, tells the daemon which node's content is wanted.
+func (r *ContentResolver) FetchRemote(keyHash []byte, pnodeHex string) ([]byte, error) {
+	if err := validateKeyHash(keyHash); err != nil {
+		return nil, err
+	}
 	hashHex := hex.EncodeToString(keyHash)
+	ref := hashHex
+	if pnodeHex != "" {
+		ref += "?pnode=" + pnodeHex
+	}
 	client := r.Client
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
 
 	for _, ep := range r.Endpoints {
-		data, err := r.fetchFromEndpoint(client, ep, hashHex)
+		data, err := r.fetchFromEndpoint(client, ep, ref)
 		if err == nil {
-			// Note: keyHash is SHA256(SHA256(plaintext)) — a content-addressing
-			// key, not a hash of the wire data. The stored/served bytes are
-			// ciphertext whose hash bears no relation to keyHash. Integrity of
-			// the ciphertext is verified at the decryption layer (AES-256-GCM
-			// authenticated encryption), not here.
-			//
-			// Cache locally for future access.
-			if r.Store != nil {
-				_ = r.Store.Put(keyHash, data) // best-effort cache
-			}
 			return data, nil
 		}
 		// Continue to next endpoint on any error.
@@ -113,4 +131,3 @@ func (r *ContentResolver) fetchFromEndpoint(client *http.Client, baseURL, hashHe
 
 	return data, nil
 }
-

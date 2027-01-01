@@ -12,7 +12,7 @@ import (
 // resolveParentDir finds the parent directory node for a given directory path.
 // Handles the root directory case (path "/" or ".").
 func (v *Vault) resolveParentDir(dirPath string, vaultIdx uint32) (*NodeState, error) {
-	parent := v.State.FindNodeByPath(dirPath)
+	parent := v.State.FindNodeInVault(vaultIdx, dirPath)
 	if parent != nil {
 		return parent, nil
 	}
@@ -137,10 +137,7 @@ func (v *Vault) buildParentSelfUpdate(parent *NodeState) (txHex string, txIDHex 
 		return "", "", fmt.Errorf("batch self-update tx: %w", err)
 	}
 
-	// Broadcast transaction if online.
-	if err := v.broadcastIfOnline(signedHex); err != nil {
-		return "", "", fmt.Errorf("vault: broadcast: %w", err)
-	}
+	v.queueTx(signedHex, result)
 
 	success = true
 

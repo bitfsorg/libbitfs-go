@@ -106,7 +106,16 @@ func (c *RPCClient) Call(ctx context.Context, method string, params []interface{
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		// bitcoind reports JSON-RPC errors with HTTP 500. That is an answer from
+		// the node, not a connection failure.
+		var rpcResp rpcResponse
+		if json.Unmarshal(respBody, &rpcResp) == nil && rpcResp.Error != nil {
+			return fmt.Errorf("network: rpc error %d: %s", rpcResp.Error.Code, rpcResp.Error.Message)
+		}
+		if len(respBody) > 1024 {
+			respBody = respBody[:1024]
+		}
 		return fmt.Errorf("%w: HTTP %d: %s", ErrConnectionFailed, resp.StatusCode, string(respBody))
 	}
 

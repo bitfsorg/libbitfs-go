@@ -812,3 +812,18 @@ func TestParseBIP37MerkleBlock_HashCountExceedsData(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "exceeds available data")
 }
+
+// bitcoind answers JSON-RPC errors with HTTP 500; a rejected transaction must
+// not look like a connection failure.
+func TestBroadcastTx_RejectionWithHTTP500(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"result":null,"error":{"code":-26,"message":"258: txn-mempool-conflict"},"id":1}`))
+	}))
+	defer server.Close()
+
+	_, err := NewRPCClient(RPCConfig{URL: server.URL}).BroadcastTx(context.Background(), "00")
+	require.ErrorIs(t, err, ErrBroadcastRejected)
+	require.NotErrorIs(t, err, ErrConnectionFailed)
+	require.ErrorContains(t, err, "txn-mempool-conflict")
+}

@@ -3,6 +3,7 @@ package vault
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -37,21 +38,60 @@ func loadWalletState(path string) (*wallet.WalletState, error) {
 	return &state, nil
 }
 
-// saveWalletState persists wallet state (indices, vaults) to disk.
-// Uses atomic tmp+rename to prevent corruption on crash. [Audit fix M]
-func (v *Vault) saveWalletState() error {
+// vaultRegistry serializes the part of wallet state other processes may edit
+// (vaults and paymail bindings), for change detection.
+func vaultRegistry(ws *wallet.WalletState) string {
+	data, _ := json.Marshal(struct {
+		Vaults  []wallet.Vault
+		Next    uint32
+		Paymail []wallet.PaymailBinding
+	}{ws.Vaults, ws.NextVaultIndex, ws.PaymailBindings})
+	return string(data)
+}
+
+// SetWalletState replaces the wallet state with one just loaded from disk.
+func (v *Vault) SetWalletState(ws *wallet.WalletState) {
+	v.WState = ws
+	v.walletBase = vaultRegistry(ws)
+}
+
+// SaveWalletState persists wallet state (indices, vaults) under the vault lock.
+func (v *Vault) SaveWalletState() error {
+	fl, err := acquireLock(filepath.Join(v.DataDir, "vault.lock"))
+	if err != nil {
+		return fmt.Errorf("vault lock: %w", err)
+	}
+	defer releaseLock(fl)
+	return v.persistWalletState()
+}
+
+// persistWalletState writes wallet state, merging with what other processes
+// wrote since it was loaded: key indices only ever grow, and the vault registry
+// on disk wins unless this process changed it. Caller holds the vault lock.
+func (v *Vault) persistWalletState() error {
 	statePath := filepath.Join(v.DataDir, "state.json")
+	disk, err := loadWalletState(statePath)
+	switch {
+	case err == nil:
+		v.WState.NextReceiveIndex = max(v.WState.NextReceiveIndex, disk.NextReceiveIndex)
+		v.WState.NextChangeIndex = max(v.WState.NextChangeIndex, disk.NextChangeIndex)
+		if vaultRegistry(v.WState) == v.walletBase {
+			v.WState.Vaults = disk.Vaults
+			v.WState.NextVaultIndex = disk.NextVaultIndex
+			v.WState.PaymailBindings = disk.PaymailBindings
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return err
+	}
+
 	data, err := json.MarshalIndent(v.WState, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal wallet state: %w", err)
 	}
-	tmpPath := statePath + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0600); err != nil {
-		return fmt.Errorf("write tmp state: %w", err)
+	if err := writeFileAtomic(statePath, data); err != nil {
+		return fmt.Errorf("write wallet state: %w", err)
 	}
-	if err := os.Rename(tmpPath, statePath); err != nil {
-		return fmt.Errorf("rename state: %w", err)
-	}
+	v.walletBase = vaultRegistry(v.WState)
 	return nil
 }
 
@@ -94,7 +134,7 @@ func (v *Vault) ResolveParentNode(remotePath string, vaultIdx uint32) (*NodeStat
 		return rootNode, name, nil
 	}
 
-	parent := v.State.FindNodeByPath(dir)
+	parent := v.State.FindNodeInVault(vaultIdx, dir)
 	if parent == nil {
 		return nil, "", fmt.Errorf("vault: parent directory %q not found", dir)
 	}
@@ -106,6 +146,18 @@ func (v *Vault) ResolveParentNode(remotePath string, vaultIdx uint32) (*NodeStat
 
 // EnsureRootExists creates the vault root node if it doesn't exist.
 func (v *Vault) EnsureRootExists(vaultIdx uint32) (*NodeState, *Result, error) {
+	var node *NodeState
+	var result *Result
+	err := v.withWriteLock(func() error {
+		var err error
+		node, result, err = v.ensureRoot(vaultIdx)
+		return err
+	})
+	return node, result, err
+}
+
+// ensureRoot implements EnsureRootExists. Must be called within withWriteLock.
+func (v *Vault) ensureRoot(vaultIdx uint32) (*NodeState, *Result, error) {
 	rootPubHex, err := v.getRootPubHex(vaultIdx)
 	if err != nil {
 		return nil, nil, err
@@ -163,6 +215,12 @@ func (v *Vault) createRootNode(vaultIdx uint32, rootPubHex string) (*NodeState, 
 	v.State.SetNode(rootPubHex, rootState)
 	v.State.SetRootTxID(vaultIdx, result.TxID) // [Audit fix H-4]
 
+	// Make the root durable now: the caller may still fail, and losing track of
+	// a broadcast root would leave its fee input looking spendable.
+	if err := v.checkpoint(); err != nil {
+		return nil, nil, err
+	}
+
 	return rootState, result, nil
 }
 
@@ -201,10 +259,7 @@ func (v *Vault) buildAndSignRootTx(kp *wallet.KeyPair, node *metanet.Node, nodeP
 		return nil, fmt.Errorf("vault: batch root tx: %w", err)
 	}
 
-	// Broadcast transaction if online.
-	if err := v.broadcastIfOnline(txHex); err != nil {
-		return nil, fmt.Errorf("vault: broadcast: %w", err)
-	}
+	v.queueTx(txHex, result)
 
 	success = true
 	v.TrackBatchUTXOs(result, []string{nodePubHex}, changePubHex)
