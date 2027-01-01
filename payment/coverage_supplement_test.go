@@ -23,17 +23,6 @@ func TestBuildHTLC_ValidScript_Length(t *testing.T) {
 	assert.Greater(t, len(scriptBytes), 100)
 }
 
-func TestBuildHTLC_DifferentTimeouts(t *testing.T) {
-	timeouts := []uint32{MinHTLCTimeout, DefaultHTLCTimeout, 100, 200, MaxHTLCTimeout}
-	for _, timeout := range timeouts {
-		params := makeHTLCParams()
-		params.Timeout = timeout
-		scriptBytes, err := BuildHTLC(params)
-		require.NoError(t, err, "timeout=%d", timeout)
-		assert.NotEmpty(t, scriptBytes)
-	}
-}
-
 func TestBuildHTLC_DifferentAmounts(t *testing.T) {
 	amounts := []uint64{1, 546, 10000, 1e8, 21e6 * 1e8}
 	for _, amount := range amounts {
@@ -284,7 +273,7 @@ func makeHTLCParams() *HTLCParams {
 		SellerAddr:   make([]byte, PubKeyHashLen),
 		CapsuleHash:  make([]byte, CapsuleHashLen),
 		Amount:       10000,
-		Timeout:      DefaultHTLCTimeout,
+		RefundHeight: testRefundHeight,
 		InvoiceID:    invoiceID,
 	}
 }

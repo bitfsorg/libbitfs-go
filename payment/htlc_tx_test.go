@@ -50,7 +50,7 @@ func TestVerifyHTLCFunding(t *testing.T) {
 		CapsuleHash:  capsuleHash,
 		Amount:       1000,
 		InvoiceID:    testHTLCInvoiceID(),
-		Timeout:      DefaultHTLCTimeout,
+		RefundHeight: testRefundHeight,
 	})
 	require.NoError(t, err)
 
@@ -142,7 +142,7 @@ func TestBuildHTLCFundingTx(t *testing.T) {
 			SellerPubKey: sellerPubKey,
 			CapsuleHash:  capsuleHash,
 			Amount:       1000,
-			Timeout:      DefaultHTLCTimeout,
+			RefundHeight: testRefundHeight,
 			UTXOs: []*HTLCUTXO{{
 				TxID:         mockTxID[:],
 				Vout:         0,
@@ -174,7 +174,7 @@ func TestBuildHTLCFundingTx(t *testing.T) {
 			SellerPubKey: sellerPubKey,
 			CapsuleHash:  capsuleHash,
 			Amount:       100, // Small amount (no dust limit enforcement)
-			Timeout:      DefaultHTLCTimeout,
+			RefundHeight: testRefundHeight,
 			UTXOs: []*HTLCUTXO{{
 				TxID:         mockTxID[:],
 				Vout:         0,
@@ -201,7 +201,7 @@ func TestBuildHTLCFundingTx(t *testing.T) {
 			SellerPubKey: sellerPubKey,
 			CapsuleHash:  capsuleHash,
 			Amount:       1000,
-			Timeout:      DefaultHTLCTimeout,
+			RefundHeight: testRefundHeight,
 			UTXOs:        nil,
 			ChangeAddr:   changeAddr,
 			InvoiceID:    testHTLCInvoiceID(),
@@ -216,7 +216,7 @@ func TestBuildHTLCFundingTx(t *testing.T) {
 			SellerPubKey: sellerPubKey,
 			CapsuleHash:  capsuleHash,
 			Amount:       100000,
-			Timeout:      DefaultHTLCTimeout,
+			RefundHeight: testRefundHeight,
 			UTXOs: []*HTLCUTXO{{
 				TxID:         mockTxID[:],
 				Vout:         0,
@@ -251,7 +251,7 @@ func TestBuildHTLCFundingTx_FeeAccountsForScriptSize(t *testing.T) {
 		SellerPubKey: sellerPubKey,
 		CapsuleHash:  capsuleHash,
 		Amount:       50000,
-		Timeout:      DefaultHTLCTimeout,
+		RefundHeight: testRefundHeight,
 		UTXOs: []*HTLCUTXO{{
 			TxID:         mockTxID[:],
 			Vout:         0,
@@ -322,7 +322,7 @@ func TestBuildSellerClaimTx(t *testing.T) {
 		CapsuleHash:  capsuleHash,
 		Amount:       1000,
 		InvoiceID:    testHTLCInvoiceID(),
-		Timeout:      DefaultHTLCTimeout,
+		RefundHeight: testRefundHeight,
 	})
 	require.NoError(t, err)
 
@@ -403,7 +403,7 @@ func TestBuildBuyerOnChainRefundTx(t *testing.T) {
 		CapsuleHash:  capsuleHash,
 		Amount:       1000,
 		InvoiceID:    testHTLCInvoiceID(),
-		Timeout:      DefaultHTLCTimeout,
+		RefundHeight: testRefundHeight,
 	})
 	require.NoError(t, err)
 
@@ -417,19 +417,15 @@ func TestBuildBuyerOnChainRefundTx(t *testing.T) {
 			HTLCScript:    htlcScript,
 			BuyerPrivKey:  buyerPriv,
 			OutputAddr:    buyerAddr,
-			Timeout:       DefaultHTLCTimeout,
 			FeeRate:       1,
 		})
 		require.NoError(t, err)
 		require.NotNil(t, refundTx)
 
-		// Verify nLockTime is set to the timeout.
-		assert.Equal(t, uint32(DefaultHTLCTimeout), refundTx.LockTime,
-			"nLockTime must be set to timeout")
-
-		// Verify sequence number enables nLockTime.
-		assert.Equal(t, uint32(0xfffffffe), refundTx.Inputs[0].SequenceNumber,
-			"sequence must be 0xfffffffe to enable nLockTime")
+		assert.Equal(t, uint32(testRefundHeight), refundTx.LockTime,
+			"nLockTime must be the refund height from the script")
+		assert.NotEqual(t, uint32(0xffffffff), refundTx.Inputs[0].SequenceNumber,
+			"sequence must be non-final to enable nLockTime")
 
 		// Verify the tx has proper structure.
 		assert.Len(t, refundTx.Inputs, 1)
@@ -437,10 +433,10 @@ func TestBuildBuyerOnChainRefundTx(t *testing.T) {
 		assert.Greater(t, refundTx.Outputs[0].Satoshis, uint64(0))
 
 		// Verify the unlocking script matches refund format:
-		// <sig> <pubkey> OP_FALSE
+		// <sig> <pubkey> <sighash preimage> OP_FALSE
 		chunks, err := refundTx.Inputs[0].UnlockingScript.Chunks()
 		require.NoError(t, err)
-		require.Len(t, chunks, 3, "refund unlocking script should have 3 chunks")
+		require.Len(t, chunks, 4, "refund unlocking script should have 4 chunks")
 
 		// First chunk: buyer's signature (DER + sighash flag)
 		assert.NotEmpty(t, chunks[0].Data, "first chunk should be signature")
@@ -451,8 +447,8 @@ func TestBuildBuyerOnChainRefundTx(t *testing.T) {
 		assert.Equal(t, buyerPriv.PubKey().Compressed(), chunks[1].Data,
 			"pubkey should match buyer's key")
 
-		// Third chunk: OP_FALSE (selects ELSE branch for refund)
-		assert.Equal(t, script.OpFALSE, chunks[2].Op,
+		// Last chunk: OP_FALSE (selects ELSE branch for refund)
+		assert.Equal(t, script.OpFALSE, chunks[3].Op,
 			"last chunk should be OP_FALSE (refund branch selector)")
 	})
 
@@ -470,7 +466,6 @@ func TestBuildBuyerOnChainRefundTx(t *testing.T) {
 			HTLCScript:    htlcScript,
 			BuyerPrivKey:  nil,
 			OutputAddr:    buyerAddr,
-			Timeout:       DefaultHTLCTimeout,
 		})
 		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrInvalidParams)
@@ -484,7 +479,6 @@ func TestBuildBuyerOnChainRefundTx(t *testing.T) {
 			HTLCScript:    nil,
 			BuyerPrivKey:  buyerPriv,
 			OutputAddr:    buyerAddr,
-			Timeout:       DefaultHTLCTimeout,
 		})
 		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrInvalidParams)
@@ -498,7 +492,6 @@ func TestBuildBuyerOnChainRefundTx(t *testing.T) {
 			HTLCScript:    htlcScript,
 			BuyerPrivKey:  buyerPriv,
 			OutputAddr:    buyerAddr,
-			Timeout:       DefaultHTLCTimeout,
 		})
 		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrInvalidParams)
@@ -513,69 +506,31 @@ func TestBuildBuyerOnChainRefundTx(t *testing.T) {
 			HTLCScript:    htlcScript,
 			BuyerPrivKey:  buyerPriv,
 			OutputAddr:    buyerAddr,
-			Timeout:       DefaultHTLCTimeout,
 		})
 		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrInsufficientPayment)
 	})
 
-	t.Run("timeout zero defaults", func(t *testing.T) {
-		refundTx, err := BuildBuyerRefundTx(&BuyerRefundParams{
-			FundingTxID:   mockTxID[:],
-			FundingVout:   0,
-			FundingAmount: 50000,
-			HTLCScript:    htlcScript,
-			BuyerPrivKey:  buyerPriv,
-			OutputAddr:    buyerAddr,
-			Timeout:       0,
-		})
-		require.NoError(t, err)
-		assert.Equal(t, uint32(DefaultHTLCTimeout), refundTx.LockTime,
-			"zero timeout should default to DefaultHTLCTimeout")
-	})
-
-	t.Run("custom timeout", func(t *testing.T) {
-		refundTx, err := BuildBuyerRefundTx(&BuyerRefundParams{
-			FundingTxID:   mockTxID[:],
-			FundingVout:   0,
-			FundingAmount: 50000,
-			HTLCScript:    htlcScript,
-			BuyerPrivKey:  buyerPriv,
-			OutputAddr:    buyerAddr,
-			Timeout:       100,
-		})
-		require.NoError(t, err)
-		assert.Equal(t, uint32(100), refundTx.LockTime)
-	})
-
-	t.Run("below minimum timeout rejected", func(t *testing.T) {
+	t.Run("not an HTLC script", func(t *testing.T) {
 		_, err := BuildBuyerRefundTx(&BuyerRefundParams{
 			FundingTxID:   mockTxID[:],
-			FundingVout:   0,
 			FundingAmount: 50000,
-			HTLCScript:    htlcScript,
+			HTLCScript:    bytes.Repeat([]byte{0x51}, 106),
 			BuyerPrivKey:  buyerPriv,
 			OutputAddr:    buyerAddr,
-			Timeout:       MinHTLCTimeout - 1,
 		})
-		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrInvalidParams)
-		assert.Contains(t, err.Error(), "below minimum")
 	})
 
-	t.Run("above maximum timeout rejected", func(t *testing.T) {
+	t.Run("key is not the buyer's", func(t *testing.T) {
 		_, err := BuildBuyerRefundTx(&BuyerRefundParams{
 			FundingTxID:   mockTxID[:],
-			FundingVout:   0,
 			FundingAmount: 50000,
 			HTLCScript:    htlcScript,
-			BuyerPrivKey:  buyerPriv,
+			BuyerPrivKey:  sellerPriv,
 			OutputAddr:    buyerAddr,
-			Timeout:       MaxHTLCTimeout + 1,
 		})
-		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrInvalidParams)
-		assert.Contains(t, err.Error(), "exceeds maximum")
 	})
 }
 
@@ -622,7 +577,7 @@ func TestHTLCRoundTrip(t *testing.T) {
 		SellerPubKey: sellerPriv.PubKey().Compressed(),
 		CapsuleHash:  capsuleHash,
 		Amount:       invoice.Price,
-		Timeout:      DefaultHTLCTimeout,
+		RefundHeight: testRefundHeight,
 		UTXOs: []*HTLCUTXO{{
 			TxID:         mockTxID[:],
 			Vout:         0,
@@ -695,7 +650,7 @@ func TestHTLCBuyerRefundRoundTrip(t *testing.T) {
 		SellerPubKey: sellerPriv.PubKey().Compressed(),
 		CapsuleHash:  capsuleHash,
 		Amount:       5000,
-		Timeout:      DefaultHTLCTimeout,
+		RefundHeight: testRefundHeight,
 		UTXOs: []*HTLCUTXO{{
 			TxID:         mockTxID[:],
 			Vout:         0,
@@ -716,14 +671,13 @@ func TestHTLCBuyerRefundRoundTrip(t *testing.T) {
 		HTLCScript:    fundingResult.HTLCScript,
 		BuyerPrivKey:  buyerPriv,
 		OutputAddr:    buyerAddr,
-		Timeout:       DefaultHTLCTimeout,
 		FeeRate:       1,
 	})
 	require.NoError(t, err)
 	require.NotNil(t, refundTx)
 
-	assert.Equal(t, uint32(DefaultHTLCTimeout), refundTx.LockTime)
-	assert.Equal(t, uint32(0xfffffffe), refundTx.Inputs[0].SequenceNumber)
+	assert.Equal(t, uint32(testRefundHeight), refundTx.LockTime)
+	require.NoError(t, runScript(refundTx), "refund must satisfy the locking script")
 
 	// Verify no capsule preimage is extractable (refund path has no capsule).
 	_, err = ParseHTLCPreimage(refundTx.Bytes(), nil)
@@ -752,7 +706,7 @@ func TestBuildSellerClaimTx_RejectsWrongCapsule(t *testing.T) {
 		CapsuleHash:  capsuleHash,
 		Amount:       50000,
 		InvoiceID:    testHTLCInvoiceID(),
-		Timeout:      DefaultHTLCTimeout,
+		RefundHeight: testRefundHeight,
 	})
 	require.NoError(t, err)
 
@@ -797,7 +751,7 @@ func TestParseHTLCPreimage_WithHashVerification(t *testing.T) {
 		SellerPubKey: sellerPub,
 		CapsuleHash:  capsuleHash,
 		Amount:       50000,
-		Timeout:      DefaultHTLCTimeout,
+		RefundHeight: testRefundHeight,
 		UTXOs:        []*HTLCUTXO{{TxID: mockTxID[:], Vout: 0, Amount: 100000, ScriptPubKey: p2pkhScript}},
 		ChangeAddr:   buyerPKH,
 		FeeRate:      1,
@@ -1023,7 +977,7 @@ func TestBuildHTLCFundingTx_WithInvoiceID(t *testing.T) {
 		SellerPubKey: sellerPriv.PubKey().Compressed(),
 		CapsuleHash:  capsuleHash,
 		Amount:       1000,
-		Timeout:      DefaultHTLCTimeout,
+		RefundHeight: testRefundHeight,
 		UTXOs: []*HTLCUTXO{{
 			TxID:         mockTxID[:],
 			Vout:         0,
@@ -1076,7 +1030,7 @@ func TestHTLCRoundTrip_WithInvoiceID(t *testing.T) {
 		SellerAddr:   sellerAddr,
 		CapsuleHash:  capsuleHash,
 		Amount:       5000,
-		Timeout:      DefaultHTLCTimeout,
+		RefundHeight: testRefundHeight,
 		InvoiceID:    invoiceID,
 	})
 	require.NoError(t, err)
@@ -1091,7 +1045,7 @@ func TestHTLCRoundTrip_WithInvoiceID(t *testing.T) {
 		SellerPubKey: sellerPriv.PubKey().Compressed(),
 		CapsuleHash:  capsuleHash,
 		Amount:       5000,
-		Timeout:      DefaultHTLCTimeout,
+		RefundHeight: testRefundHeight,
 		UTXOs: []*HTLCUTXO{{
 			TxID:         mockTxID[:],
 			Vout:         0,
@@ -1137,127 +1091,39 @@ func TestHTLCRoundTrip_WithInvoiceID(t *testing.T) {
 	t.Logf("HTLC round-trip with invoice ID replay protection OK")
 }
 
-// --- HTLC Timeout Bounds Tests ---
+// --- Refund height tests ---
 
-func TestBuildHTLCFundingTx_TimeoutDefaults(t *testing.T) {
-	buyerPriv, err := ec.NewPrivateKey()
-	require.NoError(t, err)
-
-	sellerPriv, err := ec.NewPrivateKey()
-	require.NoError(t, err)
-
-	mockTxID := make([]byte, 32)
-	mockTxID[0] = 0x01
-	buyerPKH := buyerPriv.PubKey().Hash()
-	p2pkhScript := buildTestP2PKHScript(t, buyerPKH)
-
-	baseParams := func() *HTLCFundingParams {
-		return &HTLCFundingParams{
-			BuyerPrivKey: buyerPriv,
-			SellerAddr:   sellerPriv.PubKey().Hash(),
-			SellerPubKey: sellerPriv.PubKey().Compressed(),
-			CapsuleHash:  bytes.Repeat([]byte{0xab}, 32),
-			Amount:       1000,
-			UTXOs: []*HTLCUTXO{{
-				TxID:         mockTxID,
-				Vout:         0,
-				Amount:       100000,
-				ScriptPubKey: p2pkhScript,
-			}},
-			ChangeAddr: buyerPKH,
-			FeeRate:    1,
-			InvoiceID:  testHTLCInvoiceID(),
+func TestBuildHTLC_RefundHeightBounds(t *testing.T) {
+	for height, ok := range map[uint32]bool{
+		0: false, 1: true, testRefundHeight: true,
+		maxRefundHeight - 1: true, maxRefundHeight: false, 0xffffffff: false,
+	} {
+		p := validHTLCParams()
+		p.RefundHeight = height
+		scriptBytes, err := BuildHTLC(p)
+		if !ok {
+			assert.ErrorIs(t, err, ErrHTLCBuildFailed, "height %d", height)
+			continue
 		}
+		require.NoError(t, err, "height %d", height)
+		h, err := ParseHTLCScript(scriptBytes)
+		require.NoError(t, err)
+		assert.Equal(t, height, h.RefundHeight)
 	}
-
-	t.Run("zero defaults to DefaultHTLCTimeout", func(t *testing.T) {
-		params := baseParams()
-		params.Timeout = 0
-		result, err := BuildHTLCFundingTx(params)
-		require.NoError(t, err)
-		require.NotNil(t, result)
-	})
-
-	t.Run("custom timeout within bounds", func(t *testing.T) {
-		params := baseParams()
-		params.Timeout = 100
-		result, err := BuildHTLCFundingTx(params)
-		require.NoError(t, err)
-		require.NotNil(t, result)
-	})
-
-	t.Run("minimum timeout accepted", func(t *testing.T) {
-		params := baseParams()
-		params.Timeout = MinHTLCTimeout
-		result, err := BuildHTLCFundingTx(params)
-		require.NoError(t, err)
-		require.NotNil(t, result)
-	})
-
-	t.Run("maximum timeout accepted", func(t *testing.T) {
-		params := baseParams()
-		params.Timeout = MaxHTLCTimeout
-		result, err := BuildHTLCFundingTx(params)
-		require.NoError(t, err)
-		require.NotNil(t, result)
-	})
-
-	t.Run("below minimum rejected", func(t *testing.T) {
-		params := baseParams()
-		params.Timeout = MinHTLCTimeout - 1
-		_, err := BuildHTLCFundingTx(params)
-		require.Error(t, err)
-		assert.ErrorIs(t, err, ErrInvalidParams)
-		assert.Contains(t, err.Error(), "below minimum")
-	})
-
-	t.Run("above maximum rejected", func(t *testing.T) {
-		params := baseParams()
-		params.Timeout = MaxHTLCTimeout + 1
-		_, err := BuildHTLCFundingTx(params)
-		require.Error(t, err)
-		assert.ErrorIs(t, err, ErrInvalidParams)
-		assert.Contains(t, err.Error(), "exceeds maximum")
-	})
 }
 
-func TestBuildHTLC_TimeoutBounds(t *testing.T) {
-	// Timeout is no longer embedded in the script (removed OP_CLTV for BSV
-	// compatibility). BuildHTLC ignores timeout — it's only validated at the
-	// transaction level in BuildHTLCFundingTx and BuildBuyerRefundTx.
-	params := validHTLCParams()
-
-	t.Run("below minimum accepted", func(t *testing.T) {
-		p := *params
-		p.Timeout = MinHTLCTimeout - 1
-		script, err := BuildHTLC(&p)
-		require.NoError(t, err)
-		assert.NotEmpty(t, script)
-	})
-
-	t.Run("above maximum accepted", func(t *testing.T) {
-		p := *params
-		p.Timeout = MaxHTLCTimeout + 1
-		script, err := BuildHTLC(&p)
-		require.NoError(t, err)
-		assert.NotEmpty(t, script)
-	})
-
-	t.Run("minimum accepted", func(t *testing.T) {
-		p := *params
-		p.Timeout = MinHTLCTimeout
-		script, err := BuildHTLC(&p)
-		require.NoError(t, err)
-		assert.NotEmpty(t, script)
-	})
-
-	t.Run("maximum accepted", func(t *testing.T) {
-		p := *params
-		p.Timeout = MaxHTLCTimeout
-		script, err := BuildHTLC(&p)
-		require.NoError(t, err)
-		assert.NotEmpty(t, script)
-	})
+func TestValidateRefundHeight(t *testing.T) {
+	const tip = 950000
+	require.NoError(t, ValidateRefundHeight(DefaultRefundHeight(tip), tip))
+	for height, ok := range map[uint32]bool{
+		0: false, DefaultHTLCTimeout: false, tip: false,
+		tip + MinHTLCTimeout - 1: false, tip + MinHTLCTimeout: true,
+		tip + MaxHTLCTimeout: true, tip + MaxHTLCTimeout + 1: false,
+		0xffffffff: false,
+	} {
+		assert.Equal(t, ok, ValidateRefundHeight(height, tip) == nil, "height %d", height)
+	}
+	assert.Error(t, ValidateRefundHeight(5, 0xffffffff), "must not wrap around")
 }
 
 // --- M-4: BuildHTLCFundingTx no-change output fee estimation ---
@@ -1277,11 +1143,11 @@ func TestBuildHTLCFundingTx_NoChangeOutput(t *testing.T) {
 
 	// Provide exactly enough for HTLC amount + fee without change.
 	// At 100 sat/KB:
-	//   base fee ~= ceil(277*100/1000) = 28
-	//   with-change fee ~= ceil(311*100/1000) = 32
-	// Pick surplus=30 so it is enough for base fee but not for change path.
+	//   base fee ~= ceil(402*100/1000) = 41
+	//   with-change fee ~= ceil(436*100/1000) = 44
+	// Pick surplus=43 so it is enough for base fee but not for change path.
 	htlcAmount := uint64(48000)
-	utxoAmount := uint64(48030) // surplus=30, enough for baseFee but not withChangeFee
+	utxoAmount := uint64(48043) // surplus=43, enough for baseFee but not withChangeFee
 
 	result, err := BuildHTLCFundingTx(&HTLCFundingParams{
 		BuyerPrivKey: buyerPriv,
@@ -1289,7 +1155,7 @@ func TestBuildHTLCFundingTx_NoChangeOutput(t *testing.T) {
 		SellerPubKey: sellerPriv.PubKey().Compressed(),
 		CapsuleHash:  capsuleHash,
 		Amount:       htlcAmount,
-		Timeout:      DefaultHTLCTimeout,
+		RefundHeight: testRefundHeight,
 		UTXOs: []*HTLCUTXO{{
 			TxID:         mockTxID,
 			Vout:         0,

@@ -7,6 +7,7 @@ import (
 	"github.com/bitfsorg/libbitfs-go/method42"
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	bsvhash "github.com/bsv-blockchain/go-sdk/primitives/hash"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	sighash "github.com/bsv-blockchain/go-sdk/transaction/sighash"
@@ -25,10 +26,10 @@ type HTLCUTXO struct {
 type HTLCFundingParams struct {
 	BuyerPrivKey *ec.PrivateKey // Signs the P2PKH inputs
 	SellerAddr   []byte         // 20-byte P2PKH hash
-	SellerPubKey []byte         // 33-byte compressed public key (for 2-of-2 multisig refund)
+	SellerPubKey []byte         // 33-byte compressed public key
 	CapsuleHash  []byte         // 32-byte SHA256(capsule)
 	Amount       uint64         // HTLC output satoshis
-	Timeout      uint32         // Refund timeout in blocks (0 = DefaultHTLCTimeout). Must be in [MinHTLCTimeout, MaxHTLCTimeout].
+	RefundHeight uint32         // Absolute block height from which the buyer can refund (mandatory)
 	UTXOs        []*HTLCUTXO    // Buyer's unspent outputs
 	ChangeAddr   []byte         // 20-byte change address hash
 	FeeRate      uint64         // Satoshis per KB (0 = use default)
@@ -58,8 +59,7 @@ type SellerClaimParams struct {
 }
 
 // BuyerRefundParams holds parameters for building an on-chain refund transaction.
-// The buyer can refund unilaterally after the timeout -- no seller cooperation needed.
-// The timeout is enforced at the transaction level via nLockTime (not in the script).
+// The refund height is read from the HTLC script.
 type BuyerRefundParams struct {
 	FundingTxID   []byte         // 32-byte HTLC funding tx hash
 	FundingVout   uint32         // HTLC output index
@@ -67,7 +67,6 @@ type BuyerRefundParams struct {
 	HTLCScript    []byte         // HTLC locking script bytes
 	BuyerPrivKey  *ec.PrivateKey // Signs the refund
 	OutputAddr    []byte         // 20-byte destination P2PKH hash
-	Timeout       uint32         // Block height for nLockTime
 	FeeRate       uint64         // Satoshis per KB (0 = default)
 }
 
@@ -150,19 +149,6 @@ func BuildHTLCFundingTx(params *HTLCFundingParams) (*HTLCFundingResult, error) {
 
 	htlcAmount := params.Amount
 
-	timeout := params.Timeout
-	if timeout == 0 {
-		timeout = DefaultHTLCTimeout
-	}
-	if timeout < MinHTLCTimeout {
-		return nil, fmt.Errorf("%w: timeout %d below minimum %d blocks",
-			ErrInvalidParams, timeout, MinHTLCTimeout)
-	}
-	if timeout > MaxHTLCTimeout {
-		return nil, fmt.Errorf("%w: timeout %d exceeds maximum %d blocks",
-			ErrInvalidParams, timeout, MaxHTLCTimeout)
-	}
-
 	feeRate := params.FeeRate
 	if feeRate == 0 {
 		feeRate = defaultHTLCFeeRate
@@ -176,7 +162,7 @@ func BuildHTLCFundingTx(params *HTLCFundingParams) (*HTLCFundingResult, error) {
 		SellerAddr:   params.SellerAddr,
 		CapsuleHash:  params.CapsuleHash,
 		Amount:       htlcAmount,
-		Timeout:      timeout,
+		RefundHeight: params.RefundHeight,
 		InvoiceID:    params.InvoiceID,
 	})
 	if err != nil {
@@ -416,19 +402,21 @@ func BuildSellerClaimTx(params *SellerClaimParams) (*transaction.Transaction, er
 	return tx, nil
 }
 
+// maxRefundAttempts bounds the nSequence search in BuildBuyerRefundTx. About one
+// in 520 values fits, so running out is practically impossible.
+const maxRefundAttempts = 1 << 20
+
 // BuildBuyerRefundTx creates a signed refund transaction spending the HTLC via
-// the refund path (OP_ELSE branch). The buyer can refund unilaterally after the
-// timeout -- no seller cooperation is needed.
+// the refund path (OP_ELSE branch). No seller cooperation is needed, but the
+// network accepts the transaction only once the chain has reached the refund
+// height embedded in the script, which is also the transaction's nLockTime.
 //
-// The transaction sets nLockTime = params.Timeout and sequence = 0xfffffffe to
-// enable nLockTime enforcement. The unlocking script format is:
+// The unlocking script format is:
 //
-//	<sig> <pubkey> OP_FALSE
+//	<sig> <pubkey> <sighash preimage> OP_FALSE
 //
-// Where OP_FALSE selects the ELSE branch (refund). The timeout is enforced at
-// the transaction level via nLockTime (consensus-enforced by miners). BSV
-// post-Genesis treats OP_CLTV as OP_NOP2 which is rejected by mempool policy,
-// so the timelock is not embedded in the script.
+// The HTLC script accepts only some preimages (see covenantSigPrefix), so the
+// function lowers nSequence from 0xfffffffe until the preimage fits.
 func BuildBuyerRefundTx(params *BuyerRefundParams) (*transaction.Transaction, error) {
 	if params == nil {
 		return nil, fmt.Errorf("%w: nil params", ErrInvalidParams)
@@ -439,82 +427,70 @@ func BuildBuyerRefundTx(params *BuyerRefundParams) (*transaction.Transaction, er
 	if len(params.FundingTxID) != 32 {
 		return nil, fmt.Errorf("%w: funding txid must be 32 bytes", ErrInvalidParams)
 	}
-	if len(params.HTLCScript) == 0 {
-		return nil, fmt.Errorf("%w: empty HTLC script", ErrInvalidParams)
-	}
 	if len(params.OutputAddr) != PubKeyHashLen {
 		return nil, fmt.Errorf("%w: output address must be %d bytes", ErrInvalidParams, PubKeyHashLen)
 	}
 	if params.FundingAmount == 0 {
 		return nil, fmt.Errorf("%w: funding amount must be greater than zero", ErrInvalidParams)
 	}
-
-	timeout := params.Timeout
-	if timeout == 0 {
-		timeout = DefaultHTLCTimeout
+	htlc, err := ParseHTLCScript(params.HTLCScript)
+	if err != nil {
+		return nil, err
 	}
-	if timeout < MinHTLCTimeout {
-		return nil, fmt.Errorf("%w: timeout %d below minimum %d blocks",
-			ErrInvalidParams, timeout, MinHTLCTimeout)
-	}
-	if timeout > MaxHTLCTimeout {
-		return nil, fmt.Errorf("%w: timeout %d exceeds maximum %d blocks",
-			ErrInvalidParams, timeout, MaxHTLCTimeout)
+	buyerPubKey := params.BuyerPrivKey.PubKey().Compressed()
+	if !bytes.Equal(bsvhash.Hash160(buyerPubKey), htlc.BuyerPKH) {
+		return nil, fmt.Errorf("%w: private key does not belong to the HTLC buyer", ErrInvalidParams)
 	}
 
-	feeRate := params.FeeRate
-	if feeRate == 0 {
-		feeRate = defaultHTLCFeeRate
-	}
-
-	// Estimate refund tx size: ~10 overhead + ~(73 + 33 + 1) unlocking
-	// + script + ~40 output. No sighash preimage needed.
-	estSize := 10 + 73 + 33 + 1 + uint64(len(params.HTLCScript)) + 40
-	estFee := estimateFeeByKB(estSize, feeRate)
-
+	// Sighash preimage: 156 fixed bytes + script length varint + script.
+	preimageSize := 156 + 1 + uint64(len(params.HTLCScript))
+	// Overhead, outpoint, sequence, output: ~90. Unlocking: sig, pubkey,
+	// preimage (OP_PUSHDATA2), branch selector.
+	estSize := 90 + 73 + 34 + 3 + preimageSize + 1
+	estFee := estimateFeeByKB(estSize, params.FeeRate)
 	if params.FundingAmount <= estFee {
 		return nil, fmt.Errorf("%w: funding amount %d too small for fee %d",
 			ErrInsufficientPayment, params.FundingAmount, estFee)
 	}
 
-	outputAmount := params.FundingAmount - estFee
-
 	txidHash, err := chainhash.NewHash(params.FundingTxID)
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid funding txid: %w", ErrInvalidParams, err)
 	}
-
-	tx := transaction.NewTransaction()
-	tx.LockTime = timeout
-
-	// Sequence must be < 0xffffffff for nLockTime to be enforced by miners.
-	tx.AddInput(&transaction.TransactionInput{
-		SourceTXID:       txidHash,
-		SourceTxOutIndex: params.FundingVout,
-		SequenceNumber:   0xfffffffe,
-	})
-
-	// Set source output for sighash computation.
-	htlcLockingScript := script.NewFromBytes(params.HTLCScript)
-	tx.Inputs[0].SetSourceTxOutput(&transaction.TransactionOutput{
-		Satoshis:      params.FundingAmount,
-		LockingScript: htlcLockingScript,
-	})
-
-	// Output: P2PKH to buyer.
 	outputScript, err := buildP2PKHLockScript(params.OutputAddr)
 	if err != nil {
 		return nil, fmt.Errorf("build output script: %w", err)
 	}
+
+	tx := transaction.NewTransaction()
+	tx.LockTime = htlc.RefundHeight
+	tx.AddInput(&transaction.TransactionInput{
+		SourceTXID:       txidHash,
+		SourceTxOutIndex: params.FundingVout,
+	})
+	tx.Inputs[0].SetSourceTxOutput(&transaction.TransactionOutput{
+		Satoshis:      params.FundingAmount,
+		LockingScript: script.NewFromBytes(params.HTLCScript),
+	})
 	tx.AddOutput(&transaction.TransactionOutput{
 		LockingScript: outputScript,
-		Satoshis:      outputAmount,
+		Satoshis:      params.FundingAmount - estFee,
 	})
 
-	// Compute sighash and sign with buyer's key.
-	sigHash, err := tx.CalcInputSignatureHash(0, sighash.AllForkID)
-	if err != nil {
-		return nil, fmt.Errorf("calc sighash: %w", err)
+	var preimage, sigHash []byte
+	for i := uint32(0); ; i++ {
+		if i == maxRefundAttempts {
+			return nil, fmt.Errorf("%w: no usable nSequence found", ErrHTLCBuildFailed)
+		}
+		tx.Inputs[0].SequenceNumber = 0xfffffffe - i
+		preimage, err = tx.CalcInputPreimage(0, sighash.AllForkID)
+		if err != nil {
+			return nil, fmt.Errorf("calc sighash preimage: %w", err)
+		}
+		sigHash = bsvhash.Sha256d(preimage)
+		if covenantAccepts(sigHash) {
+			break
+		}
 	}
 
 	sig, err := params.BuyerPrivKey.Sign(sigHash)
@@ -522,25 +498,25 @@ func BuildBuyerRefundTx(params *BuyerRefundParams) (*transaction.Transaction, er
 		return nil, fmt.Errorf("sign: %w", err)
 	}
 
-	buyerSigBytes := appendSighashFlag(sig.Serialize())
-	buyerPubKey := params.BuyerPrivKey.PubKey().Compressed()
-
-	// Build unlocking script for refund path (OP_ELSE branch):
-	//   <sig> <pubkey> OP_FALSE
 	unlockScript := &script.Script{}
-	if err := unlockScript.AppendPushData(buyerSigBytes); err != nil {
-		return nil, fmt.Errorf("push sig: %w", err)
-	}
-	if err := unlockScript.AppendPushData(buyerPubKey); err != nil {
-		return nil, fmt.Errorf("push buyer pubkey: %w", err)
+	for _, data := range [][]byte{appendSighashFlag(sig.Serialize()), buyerPubKey, preimage} {
+		if err := unlockScript.AppendPushData(data); err != nil {
+			return nil, fmt.Errorf("build unlocking script: %w", err)
+		}
 	}
 	if err := unlockScript.AppendOpcodes(script.OpFALSE); err != nil {
 		return nil, fmt.Errorf("push branch selector OP_FALSE: %w", err)
 	}
-
 	tx.Inputs[0].UnlockingScript = unlockScript
 
 	return tx, nil
+}
+
+// covenantAccepts reports whether the HTLC script can turn sighash z into a
+// valid signature: the last byte must be zero, and s = z+1 must be a minimally
+// encoded positive 32-byte integer not above half the group order.
+func covenantAccepts(z []byte) bool {
+	return z[31] == 0 && z[0] >= 0x01 && z[0] <= 0x7e
 }
 
 // appendSighashFlag safely appends a sighash type flag to a DER-encoded

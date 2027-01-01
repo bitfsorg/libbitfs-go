@@ -102,7 +102,7 @@ type HTLCVector struct {
 	SellerPubKeyHashHex string `json:"seller_pubkey_hash_hex"`
 	CapsuleHashHex      string `json:"capsule_hash_hex"`
 	Amount              uint64 `json:"amount"`
-	TimeoutBlocks       uint32 `json:"timeout_blocks"`
+	RefundHeight        uint32 `json:"refund_height"`
 	InvoiceIDHex        string `json:"invoice_id_hex"`
 	ScriptHex           string `json:"script_hex"`
 	ExtractedInvoiceHex string `json:"extracted_invoice_hex"`
@@ -249,7 +249,7 @@ func main() {
 	}
 
 	// --- payment_htlc ---
-	// Build an HTLC script using the sCrypt artifact with known deterministic inputs.
+	// Build an HTLC script with known deterministic inputs.
 	// Use the same parameters as the TS crosslang test for direct comparison.
 	htlcInvoiceID := must(hex.DecodeString("aabbccddeeff00112233445566778899"))
 	htlcBuyerPubKey := must(hex.DecodeString("030000000000000000000000000000000000000000000000000000000000000001"))
@@ -263,7 +263,7 @@ func main() {
 		SellerAddr:   htlcSellerAddr,
 		CapsuleHash:  htlcCapsuleHash,
 		Amount:       50000,
-		Timeout:      72,
+		RefundHeight: 950072,
 		InvoiceID:    htlcInvoiceID,
 	}))
 
@@ -276,7 +276,7 @@ func main() {
 		SellerPubKeyHashHex: hex.EncodeToString(htlcSellerAddr),
 		CapsuleHashHex:      hex.EncodeToString(htlcCapsuleHash),
 		Amount:              50000,
-		TimeoutBlocks:       72,
+		RefundHeight:        950072,
 		InvoiceIDHex:        hex.EncodeToString(htlcInvoiceID),
 		ScriptHex:           hex.EncodeToString(htlcScript),
 		ExtractedInvoiceHex: hex.EncodeToString(extractedInvoice),
