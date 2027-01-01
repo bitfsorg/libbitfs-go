@@ -30,7 +30,7 @@ func (v *Vault) Remove(opts *RemoveOpts) (*Result, error) {
 
 func (v *Vault) removeInner(opts *RemoveOpts) (*Result, error) {
 	// Find the node.
-	nodeState := v.State.FindNodeByPath(opts.Path)
+	nodeState := v.State.FindNodeInVault(opts.VaultIndex, opts.Path)
 	if nodeState == nil {
 		return nil, fmt.Errorf("vault: node %q not found", opts.Path)
 	}
@@ -38,6 +38,15 @@ func (v *Vault) removeInner(opts *RemoveOpts) (*Result, error) {
 	// Reject non-empty directory removal.
 	if nodeState.Type == "dir" && len(nodeState.Children) > 0 {
 		return nil, fmt.Errorf("vault: directory %q is not empty (%d children)", opts.Path, len(nodeState.Children))
+	}
+
+	if path.Clean("/"+opts.Path) == "/" {
+		return nil, fmt.Errorf("vault: cannot remove the root directory")
+	}
+
+	// With other hard links left, only the directory entry goes away.
+	if v.State.linkCount(nodeState.PubKeyHex) > 1 {
+		return v.unlink(opts, nodeState)
 	}
 
 	// Derive key pair for the node being deleted.
@@ -159,10 +168,7 @@ func (v *Vault) removeInner(opts *RemoveOpts) (*Result, error) {
 		return nil, fmt.Errorf("vault: batch remove tx: %w", err)
 	}
 
-	// Broadcast transaction if online.
-	if err := v.broadcastIfOnline(txHex); err != nil {
-		return nil, fmt.Errorf("vault: broadcast: %w", err)
-	}
+	v.queueTx(txHex, result)
 
 	success = true
 
@@ -170,6 +176,8 @@ func (v *Vault) removeInner(opts *RemoveOpts) (*Result, error) {
 
 	// Apply state changes atomically.
 	nodeState.TxID = txIDHex
+	nodeState.Path = ""
+	nodeState.Deleted = true
 	parent.Children = childrenAfter
 	parent.TxID = txIDHex
 
@@ -181,6 +189,37 @@ func (v *Vault) removeInner(opts *RemoveOpts) (*Result, error) {
 		TxID:    txIDHex,
 		Message: fmt.Sprintf("Removed %s (atomic: delete+parentUpdate)", opts.Path),
 		NodePub: nodeState.PubKeyHex,
+	}, nil
+}
+
+// unlink removes one of several hard links to a node, leaving the node itself.
+func (v *Vault) unlink(opts *RemoveOpts, node *NodeState) (*Result, error) {
+	parent, err := v.resolveParentDir(path.Dir(opts.Path), opts.VaultIndex)
+	if err != nil {
+		return nil, fmt.Errorf("vault: %w", err)
+	}
+
+	name := path.Base(opts.Path)
+	orig := parent.Children
+	parent.Children = make([]*ChildState, 0, len(orig))
+	for _, c := range orig {
+		if c.Name != name {
+			parent.Children = append(parent.Children, c)
+		}
+	}
+	txHex, txIDHex, err := v.buildParentSelfUpdate(parent)
+	if err != nil {
+		parent.Children = orig
+		return nil, fmt.Errorf("vault: update parent: %w", err)
+	}
+	parent.TxID = txIDHex
+	v.State.rebuildPaths() // the node may have been recorded under this name
+
+	return &Result{
+		TxHex:   txHex,
+		TxID:    txIDHex,
+		Message: fmt.Sprintf("Removed hard link %s", opts.Path),
+		NodePub: node.PubKeyHex,
 	}, nil
 }
 

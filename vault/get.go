@@ -19,7 +19,8 @@ type GetOpts struct {
 // Get downloads a file from the vault to the local filesystem.
 func (v *Vault) Get(opts *GetOpts) (*Result, error) {
 	reader, info, err := v.Cat(&CatOpts{
-		Path: opts.RemotePath,
+		VaultIndex: opts.VaultIndex,
+		Path:       opts.RemotePath,
 	})
 	if err != nil {
 		return nil, err

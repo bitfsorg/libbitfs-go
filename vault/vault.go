@@ -47,6 +47,9 @@ type Vault struct {
 	// verifyOnce deduplicates concurrent VerifyTx calls for the same txid,
 	// preventing redundant network requests. [Audit fix M-9]
 	verifyOnce sync.Map // txid string -> *verifyCall
+
+	op         *writeOp // current write operation; non-nil only under withWriteLock
+	walletBase string   // vault registry as last seen on disk (see persistWalletState)
 }
 
 // Result holds the output of a vault operation.
@@ -119,39 +122,18 @@ func New(dataDir, password string) (*Vault, error) {
 		Resolver: resolver,
 		State:    localState,
 		DataDir:  dataDir,
+
+		walletBase: vaultRegistry(wState),
 	}, nil
 }
 
-// withWriteLock executes fn while holding an exclusive vault lock.
-// It reloads state before fn and saves state after fn returns nil error.
-func (v *Vault) withWriteLock(fn func() error) error {
-	lockPath := filepath.Join(v.DataDir, "vault.lock")
-	fl, err := acquireLock(lockPath)
-	if err != nil {
-		return fmt.Errorf("vault lock: %w", err)
-	}
-	defer releaseLock(fl)
-
-	// Reload latest state to prevent stale reads.
-	if err := v.State.Reload(); err != nil {
-		return fmt.Errorf("reload state: %w", err)
-	}
-
-	if err := fn(); err != nil {
-		return err
-	}
-
-	return v.State.Save()
-}
-
-// Close releases resources. Vault node state is already persisted by each
-// write operation via withWriteLock; Close only saves wallet state (fee
-// derivation indexes) to avoid overwriting concurrent node state updates.
+// Close releases resources and persists wallet state. Vault node state is
+// already persisted by each write operation via withWriteLock.
 func (v *Vault) Close() error {
 	if v.SPVStore != nil {
 		_ = v.SPVStore.Close()
 	}
-	return v.saveWalletState()
+	return v.SaveWalletState()
 }
 
 // InitSPV initializes the SPV client and persistent header/tx store.
@@ -520,16 +502,6 @@ func (v *Vault) IsOnline() bool {
 	return v.Chain != nil
 }
 
-// broadcastIfOnline broadcasts the signed transaction if a blockchain service
-// is configured. Returns nil silently when offline (no Chain).
-func (v *Vault) broadcastIfOnline(txHex string) error {
-	if v.Chain == nil {
-		return nil
-	}
-	_, err := v.BroadcastTx(context.Background(), txHex)
-	return err
-}
-
 // BroadcastTx submits a signed transaction to the network.
 // If SPV storage is available, the tx is stored (without proof) for later verification.
 func (v *Vault) BroadcastTx(ctx context.Context, rawTxHex string) (string, error) {
@@ -541,22 +513,7 @@ func (v *Vault) BroadcastTx(ctx context.Context, rawTxHex string) (string, error
 		return "", err
 	}
 
-	// Store tx for later proof backfill (best-effort, don't fail on store error).
-	if v.SPVStore != nil {
-		rawTx, decErr := hex.DecodeString(rawTxHex)
-		if decErr == nil {
-			txidBytes := displayHexToInternal(txid)
-			if len(txidBytes) == 32 {
-				storedTx := &spv.StoredTx{
-					TxID:  txidBytes,
-					RawTx: rawTx,
-				}
-				// Ignore duplicate errors (tx may already be stored).
-				_ = v.SPVStore.Txs().PutTx(storedTx)
-			}
-		}
-	}
-
+	v.storeBroadcastTx(txid, rawTxHex)
 	return txid, nil
 }
 
@@ -573,8 +530,9 @@ func displayHexToInternal(displayHex string) []byte {
 	return b
 }
 
-// RefreshFeeUTXOs queries the network for unspent outputs at the given address
-// and adds any new ones to local state as fee UTXOs.
+// RefreshFeeUTXOs queries the network for unspent outputs at the given address,
+// adds new ones to local state as fee UTXOs, drops tracked ones that the network
+// reports as spent, and saves the result.
 // chain and derivIdx identify the HD derivation path for key lookup.
 func (v *Vault) RefreshFeeUTXOs(ctx context.Context, address, pubKeyHex string, chain, derivIdx uint32) error {
 	if v.Chain == nil {
@@ -587,27 +545,41 @@ func (v *Vault) RefreshFeeUTXOs(ctx context.Context, address, pubKeyHex string, 
 		return fmt.Errorf("vault: import address: %w", err)
 	}
 
-	utxos, err := v.Chain.ListUnspent(ctx, address)
-	if err != nil {
-		return fmt.Errorf("vault: list unspent: %w", err)
-	}
-
-	for _, u := range utxos {
-		// Use the mutex-guarded ContainsUTXO method instead of reading
-		// v.State.UTXOs directly without lock. [Audit fix M-6]
-		if !v.State.ContainsUTXO(u.TxID, u.Vout) {
-			v.State.AddUTXO(&UTXOState{
-				TxID:         u.TxID,
-				Vout:         u.Vout,
-				Amount:       u.Amount,
-				ScriptPubKey: u.ScriptPubKey,
-				PubKeyHex:    pubKeyHex,
-				Type:         "fee",
-				FeeChain:     chain,
-				FeeDerivIdx:  derivIdx,
-			})
+	return v.UpdateState(func(state *LocalState) error {
+		// Query under the lock, so that a concurrent operation cannot spend an
+		// output between the query and the update.
+		utxos, err := v.Chain.ListUnspent(ctx, address)
+		if err != nil {
+			return fmt.Errorf("vault: list unspent: %w", err)
 		}
-	}
 
-	return nil
+		listed := make(map[string]bool, len(utxos))
+		for _, u := range utxos {
+			listed[fmt.Sprintf("%s:%d", u.TxID, u.Vout)] = true
+			if !state.ContainsUTXO(u.TxID, u.Vout) {
+				state.AddUTXO(&UTXOState{
+					TxID:         u.TxID,
+					Vout:         u.Vout,
+					Amount:       u.Amount,
+					ScriptPubKey: u.ScriptPubKey,
+					PubKeyHex:    pubKeyHex,
+					Type:         "fee",
+					FeeChain:     chain,
+					FeeDerivIdx:  derivIdx,
+				})
+			}
+		}
+
+		// Absence from the listing alone is not proof (the node may not have
+		// indexed the address fully), so confirm each missing output.
+		for _, u := range state.UTXOs {
+			if u.Type != "fee" || u.Spent || u.PubKeyHex != pubKeyHex || listed[fmt.Sprintf("%s:%d", u.TxID, u.Vout)] {
+				continue
+			}
+			if _, err := v.Chain.GetUTXO(ctx, u.TxID, u.Vout); errors.Is(err, network.ErrTxNotFound) {
+				u.Spent = true
+			}
+		}
+		return nil
+	})
 }

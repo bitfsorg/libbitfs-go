@@ -32,7 +32,7 @@ func (v *Vault) Copy(opts *CopyOpts) (*Result, error) {
 
 func (v *Vault) copyInner(opts *CopyOpts) (*Result, error) {
 	// 1. Find source node by path.
-	srcNode := v.State.FindNodeByPath(opts.SrcPath)
+	srcNode := v.State.FindNodeInVault(opts.VaultIndex, opts.SrcPath)
 	if srcNode == nil {
 		return nil, fmt.Errorf("vault: source %q not found", opts.SrcPath)
 	}
@@ -40,39 +40,21 @@ func (v *Vault) copyInner(opts *CopyOpts) (*Result, error) {
 		return nil, fmt.Errorf("vault: can only copy files, %q is a %s", opts.SrcPath, srcNode.Type)
 	}
 
-	// 2. Read encrypted content from store using src's KeyHash.
-	srcKeyHash, err := hex.DecodeString(srcNode.KeyHash)
-	if err != nil {
-		return nil, fmt.Errorf("vault: invalid source key hash: %w", err)
-	}
-	ciphertext, err := v.Store.Get(srcKeyHash)
-	if err != nil {
-		return nil, fmt.Errorf("vault: read source content: %w", err)
-	}
-
-	// 3. Decrypt content using source node's key.
-	srcKP, err := v.Wallet.DeriveNodeKey(srcNode.VaultIndex, srcNode.ChildIndices, nil)
-	if err != nil {
-		return nil, fmt.Errorf("vault: derive source key: %w", err)
-	}
-
-	var srcAccess method42.Access
+	// 2-3. Read and decrypt source content.
+	srcAccess := method42.AccessFree
 	switch srcNode.Access {
 	case "private":
 		srcAccess = method42.AccessPrivate
 	case "paid":
 		return nil, fmt.Errorf("vault: %q has paid access; use daemon buyer workflow to purchase content", opts.SrcPath)
-	default:
-		srcAccess = method42.AccessFree
 	}
-
-	decResult, err := method42.Decrypt(ciphertext, srcKP.PrivateKey, srcKP.PublicKey, srcKeyHash, srcAccess)
+	plaintext, err := v.readPlaintext(srcNode)
 	if err != nil {
-		return nil, fmt.Errorf("vault: decrypt source: %w", err)
+		return nil, fmt.Errorf("vault: source %q: %w", opts.SrcPath, err)
 	}
 
 	// 4. Ensure root exists for destination vault.
-	_, _, err = v.EnsureRootExists(opts.VaultIndex)
+	_, _, err = v.ensureRoot(opts.VaultIndex)
 	if err != nil {
 		return nil, fmt.Errorf("vault: ensure root: %w", err)
 	}
@@ -100,13 +82,14 @@ func (v *Vault) copyInner(opts *CopyOpts) (*Result, error) {
 	childPubHex := hex.EncodeToString(childKP.PublicKey.Compressed())
 
 	// 8. Re-encrypt with new key (preserve same access mode as source).
-	encResult, err := method42.Encrypt(decResult.Plaintext, childKP.PrivateKey, childKP.PublicKey, srcAccess)
+	encResult, err := method42.Encrypt(plaintext, childKP.PrivateKey, childKP.PublicKey, srcAccess)
 	if err != nil {
 		return nil, fmt.Errorf("vault: encrypt copy: %w", err)
 	}
 
 	// 9. Store new encrypted content.
-	if err := v.Store.Put(encResult.KeyHash, encResult.Ciphertext); err != nil {
+	contentID, err := v.putContent(encResult.Ciphertext)
+	if err != nil {
 		return nil, fmt.Errorf("vault: store copy: %w", err)
 	}
 
@@ -211,10 +194,7 @@ func (v *Vault) copyInner(opts *CopyOpts) (*Result, error) {
 		return nil, fmt.Errorf("vault: batch copy tx: %w", err)
 	}
 
-	// Broadcast transaction if online.
-	if err := v.broadcastIfOnline(txHex); err != nil {
-		return nil, fmt.Errorf("vault: broadcast: %w", err)
-	}
+	v.queueTx(txHex, result)
 
 	success = true
 
@@ -238,6 +218,7 @@ func (v *Vault) copyInner(opts *CopyOpts) (*Result, error) {
 		Domain:       srcNode.Domain,
 		OnChain:      srcNode.OnChain,
 		Compression:  srcNode.Compression,
+		ContentID:    contentID,
 	}
 	if srcNode.PricePerKB > 0 {
 		childState.PricePerKB = srcNode.PricePerKB

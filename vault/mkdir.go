@@ -28,7 +28,7 @@ func (v *Vault) Mkdir(opts *MkdirOpts) (*Result, error) {
 
 func (v *Vault) mkdirInner(opts *MkdirOpts) (*Result, error) {
 	// Ensure root exists.
-	rootNode, rootResult, err := v.EnsureRootExists(opts.VaultIndex)
+	rootNode, rootResult, err := v.ensureRoot(opts.VaultIndex)
 	if err != nil {
 		return nil, fmt.Errorf("vault: ensure root: %w", err)
 	}
@@ -153,10 +153,7 @@ func (v *Vault) mkdirInner(opts *MkdirOpts) (*Result, error) {
 		return nil, fmt.Errorf("vault: batch mkdir tx: %w", err)
 	}
 
-	// Broadcast transaction if online.
-	if err := v.broadcastIfOnline(txHex); err != nil {
-		return nil, fmt.Errorf("vault: broadcast: %w", err)
-	}
+	v.queueTx(txHex, result)
 
 	success = true
 

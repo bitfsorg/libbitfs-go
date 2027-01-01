@@ -44,7 +44,7 @@ func (v *Vault) putFileInner(opts *PutOpts) (*Result, error) {
 	}
 
 	// Ensure root exists.
-	_, _, err = v.EnsureRootExists(opts.VaultIndex)
+	_, _, err = v.ensureRoot(opts.VaultIndex)
 	if err != nil {
 		return nil, fmt.Errorf("vault: ensure root: %w", err)
 	}
@@ -90,7 +90,8 @@ func (v *Vault) putFileInner(opts *PutOpts) (*Result, error) {
 	}
 
 	// Store encrypted content.
-	if err := v.Store.Put(encResult.KeyHash, encResult.Ciphertext); err != nil {
+	contentID, err := v.putContent(encResult.Ciphertext)
+	if err != nil {
 		return nil, fmt.Errorf("vault: store content: %w", err)
 	}
 
@@ -188,10 +189,7 @@ func (v *Vault) putFileInner(opts *PutOpts) (*Result, error) {
 		return nil, fmt.Errorf("vault: batch put tx: %w", err)
 	}
 
-	// Broadcast transaction if online.
-	if err := v.broadcastIfOnline(txHex); err != nil {
-		return nil, fmt.Errorf("vault: broadcast: %w", err)
-	}
+	v.queueTx(txHex, result)
 
 	success = true
 
@@ -215,6 +213,7 @@ func (v *Vault) putFileInner(opts *PutOpts) (*Result, error) {
 		Domain:       opts.Domain,
 		OnChain:      opts.OnChain,
 		Compression:  opts.Compression,
+		ContentID:    contentID,
 	}
 	v.State.SetNode(childPubHex, childState)
 

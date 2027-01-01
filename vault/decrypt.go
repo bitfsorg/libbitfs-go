@@ -1,7 +1,6 @@
 package vault
 
 import (
-	"bytes"
 	"encoding/hex"
 	"fmt"
 	"time"
@@ -13,7 +12,8 @@ import (
 
 // DecryptOpts holds options for the Decrypt operation.
 type DecryptOpts struct {
-	Path string // remote path
+	VaultIndex uint32
+	Path       string // remote path
 }
 
 // DecryptNode re-encrypts content from PRIVATE to FREE access.
@@ -28,7 +28,7 @@ func (v *Vault) DecryptNode(opts *DecryptOpts) (*Result, error) {
 }
 
 func (v *Vault) decryptNodeInner(opts *DecryptOpts) (*Result, error) {
-	nodeState := v.State.FindNodeByPath(opts.Path)
+	nodeState := v.State.FindNodeInVault(opts.VaultIndex, opts.Path)
 	if nodeState == nil {
 		return nil, fmt.Errorf("vault: node %q not found", opts.Path)
 	}
@@ -45,28 +45,18 @@ func (v *Vault) decryptNodeInner(opts *DecryptOpts) (*Result, error) {
 		return nil, fmt.Errorf("vault: derive key: %w", err)
 	}
 
-	// Read current ciphertext from store.
-	keyHash := mustDecodeHex(nodeState.KeyHash)
-	ciphertext, err := v.Store.Get(keyHash)
+	// Re-encrypt PRIVATE -> FREE. The current blob stays in place until commit.
+	plaintext, err := v.readPlaintext(nodeState)
 	if err != nil {
-		return nil, fmt.Errorf("vault: read content: %w", err)
+		return nil, fmt.Errorf("vault: %q: %w", opts.Path, err)
 	}
-
-	// Re-encrypt PRIVATE -> FREE.
-	reEncResult, err := method42.ReEncrypt(ciphertext, kp.PrivateKey, kp.PublicKey, keyHash, method42.AccessPrivate, method42.AccessFree)
+	encResult, err := method42.Encrypt(plaintext, kp.PrivateKey, kp.PublicKey, method42.AccessFree)
 	if err != nil {
 		return nil, fmt.Errorf("vault: re-encrypt: %w", err)
 	}
-
-	// Store new ciphertext (key_hash changes because derivation differs).
-	if err := v.Store.Put(reEncResult.KeyHash, reEncResult.Ciphertext); err != nil {
+	contentID, err := v.putContent(encResult.Ciphertext)
+	if err != nil {
 		return nil, fmt.Errorf("vault: store re-encrypted: %w", err)
-	}
-
-	// Delete old ciphertext only if key_hash changed (it won't when
-	// key_hash = SHA256(SHA256(plaintext)) which is access-mode-independent).
-	if !bytes.Equal(keyHash, reEncResult.KeyHash) {
-		_ = v.Store.Delete(keyHash)
 	}
 
 	// Build SelfUpdate payload.
@@ -75,7 +65,7 @@ func (v *Vault) decryptNodeInner(opts *DecryptOpts) (*Result, error) {
 		Type:      metanet.NodeTypeFile,
 		Op:        metanet.OpUpdate,
 		Access:    metanet.AccessFree,
-		KeyHash:   reEncResult.KeyHash,
+		KeyHash:   encResult.KeyHash,
 		Timestamp: uint64(time.Now().Unix()),
 	}
 	if nodeState.MimeType != "" {
@@ -142,10 +132,7 @@ func (v *Vault) decryptNodeInner(opts *DecryptOpts) (*Result, error) {
 		return nil, fmt.Errorf("vault: batch decrypt tx: %w", err)
 	}
 
-	// Broadcast transaction if online.
-	if err := v.broadcastIfOnline(txHex); err != nil {
-		return nil, fmt.Errorf("vault: broadcast: %w", err)
-	}
+	v.queueTx(txHex, result)
 
 	success = true
 
@@ -154,7 +141,9 @@ func (v *Vault) decryptNodeInner(opts *DecryptOpts) (*Result, error) {
 	// Update local state.
 	nodeState.TxID = txIDHex
 	nodeState.Access = "free"
-	nodeState.KeyHash = hex.EncodeToString(reEncResult.KeyHash)
+	v.releaseContent(nodeState)
+	nodeState.KeyHash = hex.EncodeToString(encResult.KeyHash)
+	nodeState.ContentID = contentID
 	v.TrackBatchUTXOs(result, []string{nodeState.PubKeyHex}, changePubHex)
 
 	return &Result{

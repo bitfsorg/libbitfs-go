@@ -1,7 +1,6 @@
 package vault
 
 import (
-	"bytes"
 	"encoding/hex"
 	"fmt"
 	"path"
@@ -37,7 +36,7 @@ func (v *Vault) moveInner(opts *MoveOpts) (*Result, error) {
 	dstDir := path.Dir(opts.DstPath)
 
 	// Find the source node.
-	nodeState := v.State.FindNodeByPath(opts.SrcPath)
+	nodeState := v.State.FindNodeInVault(opts.VaultIndex, opts.SrcPath)
 	if nodeState == nil {
 		return nil, fmt.Errorf("vault: source %q not found", opts.SrcPath)
 	}
@@ -82,7 +81,7 @@ func (v *Vault) moveInner(opts *MoveOpts) (*Result, error) {
 
 	// TX build succeeded — apply remaining state changes.
 	parent.TxID = txIDHex
-	nodeState.Path = opts.DstPath
+	v.State.rebuildPaths() // a renamed directory moves all its descendants
 
 	return &Result{
 		TxHex:   txHex,
@@ -145,35 +144,26 @@ func (v *Vault) crossDirectoryMove(opts *MoveOpts, srcNodeState *NodeState) (*Re
 		return nil, fmt.Errorf("vault: %q not found in source directory", srcName)
 	}
 
-	// 5. Read encrypted content from store via source KeyHash.
-	srcKeyHash, err := hex.DecodeString(srcNodeState.KeyHash)
-	if err != nil {
-		return nil, fmt.Errorf("vault: invalid source key hash: %w", err)
-	}
-	ciphertext, err := v.Store.Get(srcKeyHash)
-	if err != nil {
-		return nil, fmt.Errorf("vault: read source content: %w", err)
+	// 5. Moving re-keys the node, which would leave other hard links dangling.
+	if v.State.linkCount(srcNodeState.PubKeyHex) > 1 {
+		return nil, fmt.Errorf("vault: %q has other hard links; cross-directory move is not supported", opts.SrcPath)
 	}
 
-	// 6. Decrypt with source node's Method 42 key.
+	// 6. Read and decrypt source content.
 	srcKP, err := v.Wallet.DeriveNodeKey(srcNodeState.VaultIndex, srcNodeState.ChildIndices, nil)
 	if err != nil {
 		return nil, fmt.Errorf("vault: derive source key: %w", err)
 	}
-
-	var srcAccess method42.Access
+	srcAccess := method42.AccessFree
 	switch srcNodeState.Access {
 	case "private":
 		srcAccess = method42.AccessPrivate
 	case "paid":
 		return nil, fmt.Errorf("vault: %q has paid access; use daemon buyer workflow to purchase content", opts.SrcPath)
-	default:
-		srcAccess = method42.AccessFree
 	}
-
-	decResult, err := method42.Decrypt(ciphertext, srcKP.PrivateKey, srcKP.PublicKey, srcKeyHash, srcAccess)
+	plaintext, err := v.readPlaintext(srcNodeState)
 	if err != nil {
-		return nil, fmt.Errorf("vault: decrypt source: %w", err)
+		return nil, fmt.Errorf("vault: source %q: %w", opts.SrcPath, err)
 	}
 
 	// 7. Derive new child key at destination (new HD index).
@@ -186,7 +176,7 @@ func (v *Vault) crossDirectoryMove(opts *MoveOpts, srcNodeState *NodeState) (*Re
 	childPubHex := hex.EncodeToString(childKP.PublicKey.Compressed())
 
 	// 8. Re-encrypt with new key.
-	encResult, err := method42.Encrypt(decResult.Plaintext, childKP.PrivateKey, childKP.PublicKey, srcAccess)
+	encResult, err := method42.Encrypt(plaintext, childKP.PrivateKey, childKP.PublicKey, srcAccess)
 	if err != nil {
 		return nil, fmt.Errorf("vault: encrypt copy: %w", err)
 	}
@@ -305,17 +295,12 @@ func (v *Vault) crossDirectoryMove(opts *MoveOpts, srcNodeState *NodeState) (*Re
 	}
 
 	allSuccess := false
-	var storedKeyHash []byte // tracks blob written by Store.Put for rollback
 	defer func() {
 		if !allSuccess {
 			dstParentUS.Spent = false
 			srcNodeUS.Spent = false
 			srcParentUS.Spent = false
 			feeUS.Spent = false
-			// Clean up orphaned blob if Store.Put succeeded but move failed (L-NEW-9).
-			if len(storedKeyHash) > 0 {
-				_ = v.Store.Delete(storedKeyHash)
-			}
 		}
 	}()
 
@@ -377,15 +362,12 @@ func (v *Vault) crossDirectoryMove(opts *MoveOpts, srcNodeState *NodeState) (*Re
 	}
 
 	// Store new encrypted content.
-	if err := v.Store.Put(encResult.KeyHash, encResult.Ciphertext); err != nil {
+	contentID, err := v.putContent(encResult.Ciphertext)
+	if err != nil {
 		return nil, fmt.Errorf("vault: store copy: %w", err)
 	}
-	storedKeyHash = encResult.KeyHash // mark for deferred rollback if allSuccess stays false
 
-	// Broadcast transaction if online.
-	if err := v.broadcastIfOnline(txHex); err != nil {
-		return nil, fmt.Errorf("vault: broadcast: %w", err)
-	}
+	v.queueTx(txHex, result)
 
 	allSuccess = true
 
@@ -411,6 +393,7 @@ func (v *Vault) crossDirectoryMove(opts *MoveOpts, srcNodeState *NodeState) (*Re
 		Domain:       srcNodeState.Domain,
 		OnChain:      srcNodeState.OnChain,
 		Compression:  srcNodeState.Compression,
+		ContentID:    contentID,
 	}
 	if srcNodeState.PricePerKB > 0 {
 		childState.PricePerKB = srcNodeState.PricePerKB
@@ -431,17 +414,14 @@ func (v *Vault) crossDirectoryMove(opts *MoveOpts, srcNodeState *NodeState) (*Re
 	// Mark source node as deleted.
 	srcNodeState.TxID = txIDHex
 	srcNodeState.Path = "" // no longer resolvable
+	srcNodeState.Deleted = true
 
 	// Update source parent.
 	srcParent.Children = srcChildrenAfter
 	srcParent.TxID = txIDHex
 
-	// Clean up old encrypted content (best-effort).
-	// Skip if old and new key hashes are identical (free-access files with same
-	// plaintext share the same content-addressed hash).
-	if !bytes.Equal(srcKeyHash, encResult.KeyHash) {
-		_ = v.Store.Delete(srcKeyHash)
-	}
+	// The old blob is superseded once the move commits.
+	v.releaseContent(srcNodeState)
 
 	// Track batch UTXOs: [0]=child(create), [1]=delete(nil), [2]=srcParent, [3]=dstParent.
 	v.TrackBatchUTXOs(result, []string{childPubHex, "", srcParent.PubKeyHex, dstParent.PubKeyHex}, changePubHex)
