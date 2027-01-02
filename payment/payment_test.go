@@ -295,7 +295,7 @@ func validHTLCParams() *HTLCParams {
 		SellerAddr:   sellerAddr,
 		CapsuleHash:  capsuleHash[:],
 		Amount:       1000,
-		Timeout:      DefaultHTLCTimeout,
+		RefundHeight: testRefundHeight,
 		InvoiceID:    invoiceID,
 	}
 }
@@ -359,24 +359,11 @@ func TestBuildHTLC_ZeroAmount(t *testing.T) {
 	assert.ErrorIs(t, err, ErrHTLCBuildFailed)
 }
 
-func TestBuildHTLC_ZeroTimeout(t *testing.T) {
-	// Timeout is no longer embedded in the script (removed OP_CLTV for BSV
-	// compatibility). BuildHTLC does not validate timeout — it's only used
-	// at the transaction level (nLockTime) in BuildBuyerRefundTx.
-	params := validHTLCParams()
-	params.Timeout = 0
-	script, err := BuildHTLC(params)
-	require.NoError(t, err)
-	assert.NotEmpty(t, script)
-}
-
 func TestBuildHTLC_ContainsBuyerPkh(t *testing.T) {
 	params := validHTLCParams()
 	scriptBytes, err := BuildHTLC(params)
 	require.NoError(t, err)
 
-	// The buyer PKH (HASH160(BuyerPubKey)) is in the variable-offset section
-	// after the timeout push. Verify it appears in the script by searching for it.
 	expectedPkh := hash160ForTest(params.BuyerPubKey)
 	assert.True(t, bytes.Contains(scriptBytes, expectedPkh),
 		"script should contain buyer PKH = HASH160(BuyerPubKey)")
