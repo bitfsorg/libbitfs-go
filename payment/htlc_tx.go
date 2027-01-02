@@ -411,6 +411,10 @@ const maxRefundAttempts = 1 << 20
 // network accepts the transaction only once the chain has reached the refund
 // height embedded in the script, which is also the transaction's nLockTime.
 //
+// Nodes may accept an early refund without an error and hold it back until it is
+// final, so a successful broadcast does not mean that the refund went through:
+// until the refund height, the seller can still claim.
+//
 // The unlocking script format is:
 //
 //	<sig> <pubkey> <sighash preimage> OP_FALSE
